@@ -9,7 +9,7 @@ arXiv論文 [2509.19783](https://arxiv.org/abs/2509.19783) を処理した際、
 
 ## 根本原因
 
-[title_extractor.ts](src/title_extractor.ts) の [extractCitationTitleFromAbsHtml](src/title_extractor.ts#12-29) 関数に2つの問題がある。
+[title_extractor.ts](../src/title_extractor.ts) の [extractCitationTitleFromAbsHtml](../src/title_extractor.ts#12-29) 関数に2つの問題がある。
 
 ### 問題1: HTML文字参照のデコード未対応
 
@@ -34,16 +34,16 @@ const contentMatch = tag.match(/content=["']([^"']+)["']/i);
 - `Agentic Metacognition: Designing a ` ← `"` の直前で切れる
 
 > [!IMPORTANT]
-> ユーザーの仮説「サニタイズ関数の問題」ではなく、**HTML解析の正規表現**が根本原因。サニタイズ関数 [sanitizeTitleAsNoteBaseName](src/title_extractor.ts#30-34) 自体は正しく動作する（そこに到達できれば）。
+> ユーザーの仮説「サニタイズ関数の問題」ではなく、**HTML解析の正規表現**が根本原因。サニタイズ関数 [sanitizeTitleAsNoteBaseName](../src/title_extractor.ts#30-34) 自体は正しく動作する（そこに到達できれば）。
 
 ### なぜ2つのファイルが生成されるか
 
 パイプラインの流れを追うと：
 
-1. [main.ts](src/main.ts) L92: [createTempNote](src/main.ts#135-147) で仮ノート（`untitled_<timestamp>.md`）作成
-2. [main.ts](src/main.ts) L93: [extractAndRenameNoteTitle](src/title_extractor.ts#35-104) でタイトル取得 → 途中で切れたタイトル名にリネーム
-3. [main.ts](src/main.ts) L100: [fetchAndSaveArxiv](src/paper_fetcher.ts#15-142) → 途中切れタイトルのフォルダにHTMLを保存
-4. [main.ts](src/main.ts) L102: [generateSummary](src/summary_generator.ts#38-245) → **`noteFile.basename`（途中切れタイトル）のフォルダからHTMLを探す**が、もし`renameFile`後のパスとフォルダ生成のタイミング問題でズレが発生すると、異なるパスで処理が進む可能性がある
+1. [main.ts](../src/main.ts) L92: [createTempNote](../src/main.ts#135-147) で仮ノート（`untitled_<timestamp>.md`）作成
+2. [main.ts](../src/main.ts) L93: [extractAndRenameNoteTitle](../src/title_extractor.ts#35-104) でタイトル取得 → 途中で切れたタイトル名にリネーム
+3. [main.ts](../src/main.ts) L100: [fetchAndSaveArxiv](../src/paper_fetcher.ts#15-142) → 途中切れタイトルのフォルダにHTMLを保存
+4. [main.ts](../src/main.ts) L102: [generateSummary](../src/summary_generator.ts#38-245) → **`noteFile.basename`（途中切れタイトル）のフォルダからHTMLを探す**が、もし`renameFile`後のパスとフォルダ生成のタイミング問題でズレが発生すると、異なるパスで処理が進む可能性がある
 
 実際にはリネーム成功後のパスで一貫して処理が進むため、もう一つの可能性はObsidianがファイルリネーム時にインデクシング処理を走らせ、途中切れタイトルのファイルと別パスのファイルの両方が作成される内部挙動。
 
@@ -53,9 +53,9 @@ const contentMatch = tag.match(/content=["']([^"']+)["']/i);
 
 ### Title Extractor
 
-#### [MODIFY] [title_extractor.ts](src/title_extractor.ts)
+#### [MODIFY] [title_extractor.ts](../src/title_extractor.ts)
 
-**変更1**: [extractCitationTitleFromAbsHtml](src/title_extractor.ts#12-29) の正規表現を修正
+**変更1**: [extractCitationTitleFromAbsHtml](../src/title_extractor.ts#12-29) の正規表現を修正
 
 現行:
 ```typescript
@@ -92,7 +92,7 @@ function extractCitationTitleFromAbsHtml(html: string): string {
 - 属性値内の引用符も正しく処理される
 - **将来の他の特殊文字にも自動対応**
 
-**変更2**: [sanitizeTitleAsNoteBaseName](src/title_extractor.ts#30-34) に追加の無効文字対応
+**変更2**: [sanitizeTitleAsNoteBaseName](../src/title_extractor.ts#30-34) に追加の無効文字対応
 
 現状の正規表現 `[\\/:*?"<>|]` で主要な文字はカバーされているが、Obsidianが禁止する `#`、`^`、`[`、`]` も追加しておく安全策。
 
@@ -114,7 +114,46 @@ function sanitizeTitleAsNoteBaseName(input: string): string {
 
 本プロジェクトにはテストフレームワークが導入されていないため、以下の手動検証を提案します：
 
-1. **ビルド**: `npm run build` でエラーなくビルドが通ること確認
-2. **実際の動作テスト**: Obsidian Vault に `main.js` をコピーし、以下の URL で動作確認
+1. **ビルド**: `pnpm run build` でエラーなくビルドが通ること確認
+2. **問題URLでの再現確認**: Obsidian Vault に `main.js` をコピーし、以下の URL で動作確認
    - `https://arxiv.org/abs/2509.19783`（問題の論文 — タイトルに `"` と `:` を含む）
-   - **期待結果**: 1つのノートファイルが `Agentic Metacognition_ Designing a _Self-Aware_ Low-Code Agent for Failure Prediction and Human Handoff.md` として作成される（`"` と `:` が `_` に変換）
+   - **期待結果**:
+     - 1つのノートファイルのみが `Agentic Metacognition_ Designing a _Self-Aware_ Low-Code Agent for Failure Prediction and Human Handoff.md` として作成される（`"` と `:` が `_` に変換）
+     - タイトルが途中で切れた別ノートが作成されない
+     - 添付フォルダが1つだけ作成される
+     - 要約が上記ノートに追記される
+3. **特殊文字の追加確認**: 可能であれば、`citation_title` に以下を含むケースでも手動確認する
+   - `'` を含むタイトル
+   - `&amp;` など他のHTML文字参照を含むタイトル
+   - `#`、`^`、`[`、`]` を含むタイトル
+   - **期待結果**: タイトル抽出が途中で切れず、禁止文字のみ `_` に置換される
+4. **異常系確認**: `citation_title` が取得できないケースで、ノートが不正なタイトルにリネームされないことを確認する
+   - **期待結果**:
+     - エラー通知される
+     - タイトル変更が行われない
+     - 追加の不正ファイル/フォルダが生成されない
+
+### Regression Focus
+
+今回の修正では、単にタイトル文字列が正しく取得できることだけではなく、以下の副作用が解消されていることを確認対象に含める：
+
+- **二重生成防止**: ノートファイルが複数作成されないこと
+- **保存先整合性**: HTML/PDF 保存先フォルダが最終ノート名と一致すること
+- **要約追記先整合性**: `summary_generator` が正しいノートに対して処理すること
+
+### Deploy / Verification Steps
+
+1. **ビルド**: `pnpm run build`
+2. **成果物確認**:
+   - `main.js`
+   - `manifest.json`
+   - `styles.css`（存在する場合のみ）
+3. **Vaultへ配置（手動）**:
+   - `VaultFolder/.obsidian/plugins/paper_extractor/` に上記成果物をコピー
+4. **Obsidianで再読み込み**:
+   - アプリ再起動、またはプラグイン再読み込みで反映
+5. **デプロイ後確認**:
+   - `https://arxiv.org/abs/2509.19783` で問題が再発しないこと
+   - ノート/添付フォルダの二重生成がないこと
+6. **ドキュメント更新確認**:
+   - 少なくとも `CHANGELOG.md` の更新要否を確認する
