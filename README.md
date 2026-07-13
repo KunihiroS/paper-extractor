@@ -176,6 +176,14 @@ pnpm run dev
 pnpm run build
 ```
 
+### Lint
+
+```bash
+pnpm run lint
+```
+
+`eslint-suppressions.json` is a temporary, count-based baseline for pre-existing lint errors discovered during the LLM fallback work. New violations and increases beyond the recorded counts still fail lint. Removing the baseline is separate work; do not expand it for feature work.
+
 ### Manual install (local)
 
 Copy these files into your Vault:
