@@ -2,6 +2,7 @@ import * as fs from 'fs/promises';
 import {formatErrorForLog} from '../logger';
 
 export type EnvVars = {
+	LLM_PROVIDER?: string;
 	OPENAI_API_KEY?: string;
 	OPENAI_MODEL?: string;
 	CODEX_MODEL?: string;
@@ -44,6 +45,7 @@ export async function readEnvFileOrThrow(envPath: string): Promise<EnvVars> {
 
 	const vars = parseDotEnv(content);
 	return {
+		LLM_PROVIDER: vars.LLM_PROVIDER,
 		OPENAI_API_KEY: vars.OPENAI_API_KEY,
 		OPENAI_MODEL: vars.OPENAI_MODEL,
 		CODEX_MODEL: vars.CODEX_MODEL,

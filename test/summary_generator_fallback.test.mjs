@@ -11,6 +11,7 @@ obsidianRuntime.normalizePath = (value) => value.replace(/\\/g, '/').replace(/\/
 obsidianRuntime.Notice = class TestNotice {};
 obsidianRuntime.TFile = class TestTFile {};
 const {generateSummary} = jiti('../src/summary_generator.ts');
+const {TokenExpiredError} = jiti('../src/llm/types.ts');
 
 const INPUT_URL = 'https://arxiv.org/abs/2501.12345';
 const HTML_PATH = 'Papers/Test Paper/2501.12345.html';
@@ -88,7 +89,7 @@ function createHarness(overrides = {}) {
 		},
 	};
 
-	const app = {vault};
+	const app = {vault, loadLocalStorage: () => overrides.codexCliPath ?? null};
 	const settings = {
 		logDir: 'logs',
 		systemPromptPath: PROMPT_PATH,
@@ -654,6 +655,31 @@ async function testEnvReadFailureRetainsReasonWithoutExceptionMetadataOrProvider
 	}
 }
 
+async function testUnsupportedProviderSelectorIsReportedWithoutProviderOrNoteWork() {
+	const providerCalls = [];
+	const harness = createHarness({
+		chain: [attempt('codex', 'must-not-run', async () => {
+			providerCalls.push('summarize:codex');
+			return 'must not be written';
+		})],
+		dependencies: {
+			createProviderChain: async () => {
+				throw new Error('LLM_PROVIDER_INVALID');
+			},
+		},
+	});
+
+	await runSummary(harness);
+
+	assert.deepEqual(providerCalls, []);
+	assert.deepEqual(harness.modifications, []);
+	assert.deepEqual(harness.notices.at(-1), {
+		message: 'LLM_PROVIDER in the env file must be "openai" or "gemini".',
+		duration: 10000,
+	});
+	assert.match(finalLog(harness.logs), /result=NG reason=LLM_PROVIDER_INVALID(?: |$)/);
+}
+
 async function testUnexpectedProviderChainErrorOmitsAllExceptionMetadata() {
 	const privateName = 'private-error-name';
 	const privateCode = 'tenant-secret-code';
@@ -693,6 +719,71 @@ async function testUnexpectedProviderChainErrorOmitsAllExceptionMetadata() {
 	}
 }
 
+const failing = async () => { throw new Error('PROVIDER_FAILED'); };
+const chatGptNotices = (harness) => harness.notices.filter((notice) => notice.message.includes('ChatGPT token'));
+
+async function testPaidOrGeminiSummaryIsAnnouncedWithProviderAndModel() {
+	const cases = [
+		[
+			[attempt('codex', 'codex-model', failing), attempt('openai', 'openai-model', async () => 'summary')],
+			'The ChatGPT token could not be used. This summary was created with the OpenAI API key (openai-model).',
+		],
+		[
+			[
+				attempt('codex', 'codex-model', failing),
+				attempt('openai', 'openai-model', failing),
+				attempt('gemini', 'gemini-model', async () => 'summary'),
+			],
+			'The ChatGPT token could not be used. This summary was created with the Gemini API key (gemini-model).',
+		],
+	];
+	for (const [chain, expected] of cases) {
+		const harness = createHarness({chain});
+		await runSummary(harness);
+		assert.deepEqual(chatGptNotices(harness).map(({message}) => message), [expected]);
+	}
+}
+
+async function testExpiredTokenIsNamedAsTheCause() {
+	const harness = createHarness({chain: [
+		attempt('codex', 'codex-model', async () => { throw new TokenExpiredError(); }),
+		attempt('openai', 'openai-model', async () => 'summary'),
+	]});
+	await runSummary(harness);
+
+	const [notice, ...others] = chatGptNotices(harness);
+	assert.deepEqual(others, []);
+	assert.equal(
+		notice.message,
+		'The ChatGPT token has expired and could not be refreshed. This summary was created with the OpenAI API key (openai-model).'
+			+ ' Refresh the token in the plugin settings, or log in again with `codex login`.'
+	);
+	assert.equal(notice.duration, 0, 'the notice must stay until it is dismissed');
+}
+
+async function testNoProviderNoticeForChatGptOrGeminiOnlySummaries() {
+	for (const chain of [
+		[attempt('codex', 'codex-model', async () => 'summary')],
+		[attempt('gemini', 'gemini-model', async () => 'summary')],
+	]) {
+		const harness = createHarness({chain});
+		await runSummary(harness);
+		assert.deepEqual(chatGptNotices(harness), []);
+		assert.equal(harness.modifications.length, 1);
+	}
+}
+
+async function testDeviceCliPathReachesTheProviderChain() {
+	const harness = createHarness({codexCliPath: '/path/to/codex'});
+	const received = [];
+	harness.dependencies.createProviderChain = async (_settings, options) => {
+		received.push(options);
+		return [attempt('codex', 'codex-model', async () => 'summary')];
+	};
+	await runSummary(harness);
+	assert.deepEqual(received, [{codexCliPath: '/path/to/codex'}]);
+}
+
 async function testWaitIntervalAlwaysClearedAfterItStarts() {
 	const cases = [
 		{
@@ -720,9 +811,16 @@ async function testWaitIntervalAlwaysClearedAfterItStarts() {
 	}
 }
 
+let failures = 0;
+
 async function run(name, test) {
-	await test();
-	console.log(`ok - ${name}`);
+	try {
+		await test();
+		console.log(`ok - ${name}`);
+	} catch (error) {
+		failures += 1;
+		console.error(`not ok - ${name}\n${error instanceof Error ? error.message : String(error)}`);
+	}
 }
 
 async function main() {
@@ -742,9 +840,15 @@ async function main() {
 	await run('invalid timeout fails before chain construction', testInvalidTimeoutFailsBeforeChainAndProviderAttempts);
 	await run('missing env path retains specific diagnostics without provider or note work', testMissingEnvPathRetainsSpecificDiagnosticsWithoutProviderOrNoteWork);
 	await run('env read failure retains reason without exception metadata or provider or note work', testEnvReadFailureRetainsReasonWithoutExceptionMetadataOrProviderOrNoteWork);
+	await run('unsupported provider selector is reported without provider or note work', testUnsupportedProviderSelectorIsReportedWithoutProviderOrNoteWork);
 	await run('unexpected provider-chain error omits all exception metadata', testUnexpectedProviderChainErrorOmitsAllExceptionMetadata);
 	await run('wait interval is always cleared after starting', testWaitIntervalAlwaysClearedAfterItStarts);
-	console.log('summary_generator_fallback integration tests passed');
+	await run('a summary from an API key or Gemini is announced with provider and model', testPaidOrGeminiSummaryIsAnnouncedWithProviderAndModel);
+	await run('an expired token is named as the cause', testExpiredTokenIsNamedAsTheCause);
+	await run('no provider notice for ChatGPT or Gemini-only summaries', testNoProviderNoticeForChatGptOrGeminiOnlySummaries);
+	await run('the CLI path of this device reaches the provider chain', testDeviceCliPathReachesTheProviderChain);
+	if (failures > 0) process.exitCode = 1;
+	else console.log('summary_generator_fallback integration tests passed');
 }
 
 main().catch((error) => {

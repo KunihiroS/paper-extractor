@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import jitiFactory from 'jiti';
+import {fakeCli, REPLY_OK, withCli} from './codex_fixtures.mjs';
 
 const jiti = jitiFactory(import.meta.url);
 const providerModule = jiti('../src/llm/createProvider.ts');
@@ -53,62 +55,160 @@ async function testExportExists() {
 	assert.equal(typeof createProviderChain, 'function');
 }
 
-async function testLegacyProviderSelectorIsRemoved() {
-	assert.equal(Object.hasOwn(providerModule, 'createProvider'), false);
-	await withEnvFile([
-		'LLM_PROVIDER=gemini',
-		'OPENAI_API_KEY=openai-key',
-		'OPENAI_MODEL=openai-model',
-	].join('\n'), async (envPath) => {
+function fullEnv(overrides = {}) {
+	return {
+		LLM_PROVIDER: 'openai',
+		OPENAI_API_KEY: 'openai-key',
+		OPENAI_MODEL: 'openai-model',
+		CODEX_MODEL: 'codex-model',
+		GEMINI_API_KEY: 'gemini-key',
+		GEMINI_MODEL: 'gemini-model',
+		...overrides,
+	};
+}
+
+function attemptNamed(chain, providerName) {
+	const found = chain.find((attempt) => attempt.providerName === providerName);
+	assert.ok(found, `missing ${providerName} attempt`);
+	return found;
+}
+
+async function testEnvFileExposesProviderSelector() {
+	await withEnvFile('LLM_PROVIDER="gemini"', async (envPath) => {
 		const env = await readEnvFileOrThrow(envPath);
-		assert.equal(Object.hasOwn(env, 'LLM_PROVIDER'), false);
+		assert.equal(env.LLM_PROVIDER, 'gemini');
 	});
 }
 
-async function testFixedOrderAndMetadataIgnoreLegacySelector() {
-	for (const legacyProvider of ['openai', 'gemini', 'invalid', undefined]) {
-		const chain = await createProviderChain(settings(), dependencies({
-			LLM_PROVIDER: legacyProvider,
-			OPENAI_API_KEY: ' openai-key ',
-			OPENAI_MODEL: ' openai-model ',
-			CODEX_MODEL: ' codex-model ',
-			GEMINI_API_KEY: ' gemini-key ',
-			GEMINI_MODEL: ' gemini-model ',
-		}));
+async function testOpenAiSelectorTriesCodexThenApiKeyThenGemini() {
+	for (const selector of ['openai', ' openai ', undefined, '', '   ']) {
+		const chain = await createProviderChain(settings(), dependencies(fullEnv({LLM_PROVIDER: selector})));
 
 		assert.deepEqual(chain.map(({providerName, model}) => ({providerName, model})), [
-			{providerName: 'openai', model: 'openai-model'},
 			{providerName: 'codex', model: 'codex-model'},
+			{providerName: 'openai', model: 'openai-model'},
 			{providerName: 'gemini', model: 'gemini-model'},
-		]);
+		], `selector=${String(selector)}`);
 	}
 }
 
-async function testCodexModelConfiguredTrimAndDefault() {
-	for (const testCase of [
-		{line: 'CODEX_MODEL=  configured-codex  ', expected: 'configured-codex'},
-		{line: 'CODEX_MODEL=   ', expected: 'gpt-5.4-mini'},
-		{line: '# CODEX_MODEL absent', expected: 'gpt-5.4-mini'},
-	]) {
-		await withEnvFile(testCase.line, async (envPath) => {
+async function testOpenAiSelectorStopsAtTheFirstSuccess() {
+	const cases = [
+		{failing: [], expectedCalls: ['codex']},
+		{failing: ['codex'], expectedCalls: ['codex', 'openai']},
+		{failing: ['codex', 'openai'], expectedCalls: ['codex', 'openai', 'gemini']},
+	];
+	for (const {failing, expectedCalls} of cases) {
+		const calls = [];
+		const recording = (name) => () => ({summarize: async () => {
+			calls.push(name);
+			if (failing.includes(name)) throw new Error('failed');
+			return `${name} summary`;
+		}});
+		const chain = await createProviderChain(settings(), dependencies(fullEnv(), {
+			createCodex: recording('codex'),
+			createOpenAi: recording('openai'),
+			createGemini: recording('gemini'),
+		}));
+
+		const result = await summarizeWithFallback(chain, params, {timeoutMs: 100});
+
+		assert.deepEqual(calls, expectedCalls);
+		assert.equal(result.providerName, expectedCalls.at(-1));
+	}
+}
+
+async function testGeminiSelectorTriesOnlyGemini() {
+	const constructed = [];
+	const chain = await createProviderChain(settings(), dependencies(fullEnv({LLM_PROVIDER: 'gemini'}), {
+		createCodex: () => {
+			constructed.push('codex');
+			return provider();
+		},
+		createOpenAi: () => {
+			constructed.push('openai');
+			return provider();
+		},
+		createGemini: () => {
+			constructed.push('gemini');
+			return provider();
+		},
+	}));
+
+	assert.deepEqual(chain.map(({providerName, model}) => ({providerName, model})), [
+		{providerName: 'gemini', model: 'gemini-model'},
+	]);
+	assert.deepEqual(constructed, ['gemini']);
+}
+
+async function testUnsupportedSelectorIsRejectedWithoutEchoingTheValue() {
+	for (const selector of ['codex', 'OpenAI', 'openai,gemini', 'misplaced-secret-value']) {
+		const constructed = [];
+		const recording = (name) => () => {
+			constructed.push(name);
+			return provider();
+		};
+
+		const code = await rejectionCode(() => createProviderChain(settings(), dependencies(fullEnv({LLM_PROVIDER: selector}), {
+			createCodex: recording('codex'),
+			createOpenAi: recording('openai'),
+			createGemini: recording('gemini'),
+		})));
+
+		assert.equal(code, 'LLM_PROVIDER_INVALID', selector);
+		assert.deepEqual(constructed, [], selector);
+	}
+}
+
+async function testCodexModelPrefersCodexModelThenOpenAiModel() {
+	const cases = [
+		{lines: ['CODEX_MODEL=  configured-codex  ', 'OPENAI_MODEL=openai-model'], expected: 'configured-codex'},
+		{lines: ['CODEX_MODEL=   ', 'OPENAI_MODEL=  openai-model  '], expected: 'openai-model'},
+		{lines: ['OPENAI_MODEL=openai-model'], expected: 'openai-model'},
+	];
+	for (const {lines, expected} of cases) {
+		await withEnvFile(lines.join('\n'), async (envPath) => {
+			const received = [];
 			const chain = await createProviderChain(settings(envPath), {
 				createOpenAi: () => provider(),
-				createCodex: () => provider(),
+				createCodex: (model) => {
+					received.push(model);
+					return provider();
+				},
 				createGemini: () => provider(),
 			});
-			assert.equal(chain.length, 3);
-			assert.equal(chain[1].model, testCase.expected);
+			assert.equal(attemptNamed(chain, 'codex').model, expected);
+			assert.deepEqual(received, [expected]);
 		});
 	}
+}
+
+async function testMissingCodexAndOpenAiModelsFailOnlyTheirOwnAttempts() {
+	let codexConstructed = 0;
+	const chain = await createProviderChain(settings(), dependencies(fullEnv({CODEX_MODEL: ' ', OPENAI_MODEL: undefined}), {
+		createCodex: () => {
+			codexConstructed += 1;
+			return provider();
+		},
+	}));
+
+	assert.equal(attemptNamed(chain, 'codex').model, '');
+	assert.equal(codexConstructed, 0);
+	assert.equal(
+		await rejectionCode(() => attemptNamed(chain, 'codex').provider.summarize(params)),
+		'CODEX_MODEL_MISSING'
+	);
+	const result = await summarizeWithFallback(chain, params, {timeoutMs: 100});
+	assert.equal(result.providerName, 'gemini');
 }
 
 async function testFactoryExceptionsAreIsolatedWithoutRawValues() {
 	const secret = 'factory-secret-must-not-survive';
 	const thrownValues = [new Error(`constructor failed: ${secret}`), {token: secret}, secret];
 	const factoryCases = [
-		{factory: 'createOpenAi', attempt: 0, code: 'OPENAI_PROVIDER_CREATE_FAILED'},
-		{factory: 'createCodex', attempt: 1, code: 'CODEX_PROVIDER_CREATE_FAILED'},
-		{factory: 'createGemini', attempt: 2, code: 'GEMINI_PROVIDER_CREATE_FAILED'},
+		{factory: 'createOpenAi', providerName: 'openai', code: 'OPENAI_PROVIDER_CREATE_FAILED'},
+		{factory: 'createCodex', providerName: 'codex', code: 'CODEX_PROVIDER_CREATE_FAILED'},
+		{factory: 'createGemini', providerName: 'gemini', code: 'GEMINI_PROVIDER_CREATE_FAILED'},
 	];
 
 	for (const factoryCase of factoryCases) {
@@ -126,7 +226,7 @@ async function testFactoryExceptionsAreIsolatedWithoutRawValues() {
 			}));
 
 			assert.equal(chain.length, 3, factoryCase.factory);
-			const failedAttempt = chain[factoryCase.attempt];
+			const failedAttempt = attemptNamed(chain, factoryCase.providerName);
 			assert.equal(
 				await rejectionCode(() => failedAttempt.provider.summarize(params)),
 				factoryCase.code,
@@ -143,22 +243,16 @@ async function testFactoryExceptionsAreIsolatedWithoutRawValues() {
 	}
 }
 
-async function testFactoryFailureFallsBackToLaterProviderInFixedOrder() {
+async function testFactoryFailureFallsBackToTheNextProvider() {
 	const calls = [];
-	const chain = await createProviderChain(settings(), dependencies({
-		OPENAI_API_KEY: 'openai-key',
-		OPENAI_MODEL: 'openai-model',
-		CODEX_MODEL: 'codex-model',
-		GEMINI_API_KEY: 'gemini-key',
-		GEMINI_MODEL: 'gemini-model',
-	}, {
-		createOpenAi: () => {
-			calls.push('construct-openai');
+	const chain = await createProviderChain(settings(), dependencies(fullEnv(), {
+		createCodex: () => {
+			calls.push('construct-codex');
 			throw new Error('Authorization: Bearer factory-secret');
 		},
-		createCodex: () => ({summarize: async () => {
-			calls.push('summarize-codex');
-			return 'codex recovered summary';
+		createOpenAi: () => ({summarize: async () => {
+			calls.push('summarize-openai');
+			return 'openai recovered summary';
 		}}),
 		createGemini: () => {
 			calls.push('construct-gemini');
@@ -166,18 +260,17 @@ async function testFactoryFailureFallsBackToLaterProviderInFixedOrder() {
 		},
 	}));
 
-	assert.equal(chain.length, 3);
 	const result = await summarizeWithFallback(chain, params, {timeoutMs: 100});
 	assert.deepEqual(
 		{summary: result.summary, providerName: result.providerName, attempts: result.attempts, calls},
 		{
-			summary: 'codex recovered summary',
-			providerName: 'codex',
+			summary: 'openai recovered summary',
+			providerName: 'openai',
 			attempts: [
-				{attempt: 1, providerName: 'openai', model: 'openai-model', outcome: 'failure', reason: 'PROVIDER_ERROR'},
-				{attempt: 2, providerName: 'codex', model: 'codex-model', outcome: 'success'},
+				{attempt: 1, providerName: 'codex', model: 'codex-model', outcome: 'failure', reason: 'PROVIDER_ERROR'},
+				{attempt: 2, providerName: 'openai', model: 'openai-model', outcome: 'success'},
 			],
-			calls: ['construct-openai', 'construct-gemini', 'summarize-codex'],
+			calls: ['construct-codex', 'construct-gemini', 'summarize-openai'],
 		}
 	);
 }
@@ -190,9 +283,9 @@ async function testInvalidConfiguredModelsAreSafeDeferredFailures() {
 		{name: '257 characters', value: 'm'.repeat(257)},
 	];
 	const providerCases = [
-		{envKey: 'OPENAI_MODEL', factory: 'createOpenAi', attempt: 0, code: 'OPENAI_MODEL_INVALID'},
-		{envKey: 'CODEX_MODEL', factory: 'createCodex', attempt: 1, code: 'CODEX_MODEL_INVALID'},
-		{envKey: 'GEMINI_MODEL', factory: 'createGemini', attempt: 2, code: 'GEMINI_MODEL_INVALID'},
+		{envKey: 'OPENAI_MODEL', factory: 'createOpenAi', providerName: 'openai', code: 'OPENAI_MODEL_INVALID'},
+		{envKey: 'CODEX_MODEL', factory: 'createCodex', providerName: 'codex', code: 'CODEX_MODEL_INVALID'},
+		{envKey: 'GEMINI_MODEL', factory: 'createGemini', providerName: 'gemini', code: 'GEMINI_MODEL_INVALID'},
 	];
 
 	for (const providerCase of providerCases) {
@@ -214,7 +307,7 @@ async function testInvalidConfiguredModelsAreSafeDeferredFailures() {
 			}));
 
 			assert.equal(chain.length, 3, `${providerCase.envKey}/${invalidValue.name}`);
-			const failedAttempt = chain[providerCase.attempt];
+			const failedAttempt = attemptNamed(chain, providerCase.providerName);
 			assert.equal(failedAttempt.model, '<invalid>', `${providerCase.envKey}/${invalidValue.name}`);
 			assert.equal(invalidFactoryCalls, 0, `${providerCase.envKey}/${invalidValue.name}`);
 			assert.equal(
@@ -258,8 +351,8 @@ async function testEnvFileTabAndControlModelsAreSanitized() {
 		assert.equal(chain.length, 3);
 		assert.deepEqual(chain.slice(0, 2).map(({model}) => model), ['<invalid>', '<invalid>']);
 		assert.deepEqual(calls, []);
-		assert.equal(await rejectionCode(() => chain[0].provider.summarize(params)), 'OPENAI_MODEL_INVALID');
-		assert.equal(await rejectionCode(() => chain[1].provider.summarize(params)), 'CODEX_MODEL_INVALID');
+		assert.equal(await rejectionCode(() => attemptNamed(chain, 'openai').provider.summarize(params)), 'OPENAI_MODEL_INVALID');
+		assert.equal(await rejectionCode(() => attemptNamed(chain, 'codex').provider.summarize(params)), 'CODEX_MODEL_INVALID');
 	});
 }
 
@@ -290,8 +383,8 @@ async function testValidModelIdBoundaryAndCommonCharacters() {
 
 		assert.equal(chain.length, 3);
 		assert.deepEqual(received, [
-			['openai', modelId],
 			['codex', modelId],
+			['openai', modelId],
 			['gemini', modelId],
 		]);
 	}
@@ -301,29 +394,29 @@ async function testMissingConfigurationIsDeferredPerAttempt() {
 	const cases = [
 		{
 			name: 'OpenAI model takes precedence over key',
-			env: {OPENAI_API_KEY: '', OPENAI_MODEL: '   ', GEMINI_API_KEY: 'gemini-key', GEMINI_MODEL: 'gemini-model'},
-			attempt: 0,
+			env: {CODEX_MODEL: 'codex-model', OPENAI_API_KEY: '', OPENAI_MODEL: '   ', GEMINI_API_KEY: 'gemini-key', GEMINI_MODEL: 'gemini-model'},
+			providerName: 'openai',
 			expectedModel: '',
 			expectedCode: 'OPENAI_MODEL_MISSING',
 		},
 		{
 			name: 'OpenAI key is checked after model',
 			env: {OPENAI_API_KEY: '   ', OPENAI_MODEL: 'openai-model', GEMINI_API_KEY: 'gemini-key', GEMINI_MODEL: 'gemini-model'},
-			attempt: 0,
+			providerName: 'openai',
 			expectedModel: 'openai-model',
 			expectedCode: 'OPENAI_API_KEY_MISSING',
 		},
 		{
 			name: 'Gemini key takes precedence over model',
 			env: {OPENAI_API_KEY: 'openai-key', OPENAI_MODEL: 'openai-model', GEMINI_API_KEY: '', GEMINI_MODEL: '   '},
-			attempt: 2,
+			providerName: 'gemini',
 			expectedModel: '',
 			expectedCode: 'GEMINI_API_KEY_MISSING',
 		},
 		{
 			name: 'Gemini model is checked after key',
 			env: {OPENAI_API_KEY: 'openai-key', OPENAI_MODEL: 'openai-model', GEMINI_API_KEY: 'gemini-key', GEMINI_MODEL: undefined},
-			attempt: 2,
+			providerName: 'gemini',
 			expectedModel: '',
 			expectedCode: 'GEMINI_MODEL_MISSING',
 		},
@@ -341,13 +434,13 @@ async function testMissingConfigurationIsDeferredPerAttempt() {
 		}));
 
 		assert.equal(chain.length, 3, testCase.name);
-		assert.equal(chain[testCase.attempt].model, testCase.expectedModel, testCase.name);
+		assert.equal(attemptNamed(chain, testCase.providerName).model, testCase.expectedModel, testCase.name);
 		assert.equal(
-			await rejectionCode(() => chain[testCase.attempt].provider.summarize(params)),
+			await rejectionCode(() => attemptNamed(chain, testCase.providerName).provider.summarize(params)),
 			testCase.expectedCode,
 			testCase.name
 		);
-		assert.equal(await chain[1].provider.summarize(params), 'codex usable', testCase.name);
+		assert.equal(await attemptNamed(chain, 'codex').provider.summarize(params), 'codex usable', testCase.name);
 		assert.deepEqual(calls, ['codex'], testCase.name);
 	}
 }
@@ -376,8 +469,8 @@ async function testValidFactoriesReceiveTrimmedConfiguration() {
 	}));
 
 	assert.deepEqual(received, [
-		['openai', 'openai-key', 'openai-model'],
 		['codex', 'codex-model'],
+		['openai', 'openai-key', 'openai-model'],
 		['gemini', 'gemini-key', 'gemini-model'],
 	]);
 }
@@ -399,7 +492,7 @@ async function testCodexAuthIsLazyAtConstruction() {
 
 	assert.equal(chain.length, 3);
 	assert.equal(authReads, 0);
-	assert.equal(await chain[1].provider.summarize(params), 'codex summary');
+	assert.equal(await attemptNamed(chain, 'codex').provider.summarize(params), 'codex summary');
 	assert.equal(authReads, 1);
 }
 
@@ -422,17 +515,43 @@ async function testEnvPathAndReadFailuresRemainFactoryFailures() {
 	assert.equal(readCalls, 1);
 }
 
+async function testDefaultCodexProviderRefreshesThroughTheConfiguredCli() {
+	const claims = {exp: Math.floor(Date.now() / 1000) - 60};
+	await withCli(fakeCli(REPLY_OK), async ({root, cliPath, calls}) => {
+		const previousHome = process.env.HOME;
+		process.env.HOME = root;
+		try {
+			const chain = await createProviderChain(settings(), {
+				readEnv: async () => fullEnv(),
+				codexCliPath: cliPath,
+			});
+			const code = await rejectionCode(() => attemptNamed(chain, 'codex').provider.summarize({
+				systemPrompt: 'system',
+				userContent: 'paper',
+			}));
+			assert.equal(code, 'TOKEN_EXPIRED');
+		} finally {
+			process.env.HOME = previousHome;
+		}
+		assert.equal((await calls()).at(-1).method, 'account/read');
+	}, {claims});
+}
+
 async function testManifestDeclaresDesktopOnly() {
 	const manifest = jiti('../manifest.json');
 	assert.equal(manifest.isDesktopOnly, true);
 }
 
 await testExportExists();
-await testLegacyProviderSelectorIsRemoved();
-await testFixedOrderAndMetadataIgnoreLegacySelector();
-await testCodexModelConfiguredTrimAndDefault();
+await testEnvFileExposesProviderSelector();
+await testOpenAiSelectorTriesCodexThenApiKeyThenGemini();
+await testOpenAiSelectorStopsAtTheFirstSuccess();
+await testGeminiSelectorTriesOnlyGemini();
+await testUnsupportedSelectorIsRejectedWithoutEchoingTheValue();
+await testCodexModelPrefersCodexModelThenOpenAiModel();
+await testMissingCodexAndOpenAiModelsFailOnlyTheirOwnAttempts();
 await testFactoryExceptionsAreIsolatedWithoutRawValues();
-await testFactoryFailureFallsBackToLaterProviderInFixedOrder();
+await testFactoryFailureFallsBackToTheNextProvider();
 await testInvalidConfiguredModelsAreSafeDeferredFailures();
 await testEnvFileTabAndControlModelsAreSanitized();
 await testValidModelIdBoundaryAndCommonCharacters();
@@ -440,6 +559,7 @@ await testMissingConfigurationIsDeferredPerAttempt();
 await testValidFactoriesReceiveTrimmedConfiguration();
 await testCodexAuthIsLazyAtConstruction();
 await testEnvPathAndReadFailuresRemainFactoryFailures();
+await testDefaultCodexProviderRefreshesThroughTheConfiguredCli();
 await testManifestDeclaresDesktopOnly();
 
 console.log('llm_provider_chain tests passed');

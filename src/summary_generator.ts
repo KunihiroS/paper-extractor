@@ -1,5 +1,6 @@
 import {App, Notice, TFile, normalizePath} from 'obsidian';
 import {extractArxivIdFromUrl} from './arxiv';
+import {loadCodexCliPath} from './codex_settings';
 import {
 	appendLogLine,
 	endLogBlock,
@@ -10,7 +11,7 @@ import {
 import type {LogBlock} from './logger';
 import type {MyPluginSettings} from './settings';
 import {createProviderChain} from './llm/createProvider';
-import {summarizeWithFallback} from './llm/fallback';
+import {summarizeWithFallback, type FallbackResult} from './llm/fallback';
 
 export type SummaryGeneratorDependencies = {
 	notice?: (message: string, duration?: number) => void;
@@ -57,6 +58,18 @@ function upsertSummaryBlock(noteText: string, summaryMarkdown: string): string {
 
 	const suffix = noteText.endsWith('\n') ? '\n' : '\n\n';
 	return `${noteText}${suffix}${block}`;
+}
+
+// Says when a summary did not come from the ChatGPT token although that token was tried first.
+// Without this notice, API charges would go unnoticed.
+function describeProviderSwitch(result: FallbackResult): string | undefined {
+	const codex = result.attempts.find((attempt) => attempt.providerName === 'codex');
+	if (codex?.outcome !== 'failure') return undefined;
+	const source = `This summary was created with the ${result.providerName === 'openai' ? 'OpenAI' : 'Gemini'} API key (${result.model}).`;
+	return codex.reason === 'TOKEN_EXPIRED'
+		? `The ChatGPT token has expired and could not be refreshed. ${source}`
+			+ ' Refresh the token in the plugin settings, or log in again with `codex login`.'
+		: `The ChatGPT token could not be used. ${source}`;
 }
 
 export async function generateSummary(
@@ -166,7 +179,7 @@ export async function generateSummary(
 
 		let providerChain;
 		try {
-			providerChain = await dependencies.createProviderChain(settings);
+			providerChain = await dependencies.createProviderChain(settings, {codexCliPath: loadCodexCliPath(app)});
 		} catch (e) {
 			const errorToken = e instanceof Error ? e.message.trim().split(/\s+/, 1)[0] : '';
 			if (errorToken === 'ENV_PATH_MISSING') {
@@ -175,6 +188,9 @@ export async function generateSummary(
 			} else if (errorToken === 'ENV_READ_FAILED') {
 				reason = 'ENV_READ_FAILED';
 				dependencies.notice('Failed to read env file.', 10000);
+			} else if (errorToken === 'LLM_PROVIDER_INVALID') {
+				reason = 'LLM_PROVIDER_INVALID';
+				dependencies.notice('LLM_PROVIDER in the env file must be "openai" or "gemini".', 10000);
 			} else {
 				reason = 'PROVIDER_CHAIN_CREATE_FAILED';
 				dependencies.notice('LLM provider chain could not be created.', 10000);
@@ -219,6 +235,9 @@ export async function generateSummary(
 		providerName = fallbackResult.providerName;
 		model = fallbackResult.model;
 		summaryChars = fallbackResult.summary.length;
+		const providerSwitch = describeProviderSwitch(fallbackResult);
+		// Stays until it is dismissed: a summary takes minutes, so nobody may be looking at the screen.
+		if (providerSwitch !== undefined) dependencies.notice(providerSwitch, 0);
 
 		dependencies.notice('(4/4) Writing note.');
 		const latestFile = app.vault.getAbstractFileByPath(originalNotePath);

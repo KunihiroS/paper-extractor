@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
 import MyPlugin from "./main";
+import { renderCodexSettings } from "./codex_settings";
 
 export interface MyPluginSettings {
 	logDir: string;
@@ -100,5 +101,6 @@ export class SampleSettingTab extends PluginSettingTab {
 					}
 				}));
 
+		renderCodexSettings(containerEl, this.app);
 	}
 }
