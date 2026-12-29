@@ -21,6 +21,8 @@ The plugin is designed to be used from the **Command Palette**.
 
 Open **Settings → Community plugins → paper_extractor**.
 
+Obsidian 1.8.7 or later is required.
+
 ### Required
 
 - **Log directory (Vault path)** (`logDir`)
@@ -42,16 +44,21 @@ Open **Settings → Community plugins → paper_extractor**.
 
 ```dotenv
 ########################################
+# Provider selection: "openai" (default) or "gemini"
+########################################
+LLM_PROVIDER="openai"
+
+########################################
 # OpenAI API key
 ########################################
 OPENAI_API_KEY="YOUR_OPENAI_API_KEY"
 OPENAI_MODEL="gpt-5.2"
 
 ########################################
-# Codex OAuth (optional model override)
+# ChatGPT token (optional model override)
 ########################################
-# Defaults to gpt-5.4-mini when omitted or empty
-CODEX_MODEL="gpt-5.4-mini"
+# Uses OPENAI_MODEL when omitted or empty
+CODEX_MODEL=""
 
 ########################################
 # Gemini API key
@@ -62,16 +69,40 @@ GEMINI_MODEL="gemini-3-flash-preview"
 
 Summary generation behavior:
 
-- Providers are attempted in a fixed order: OpenAI API key → Codex OAuth → Gemini API key. There is no provider selector.
+- `LLM_PROVIDER` selects which providers are attempted, and in which order:
+
+  | `LLM_PROVIDER` | Providers |
+  |---|---|
+  | `openai`, empty, or missing | ChatGPT token → OpenAI API key → Gemini API key |
+  | `gemini` | Gemini API key only |
+  | anything else | None. The run stops with a message, and the value is not shown. |
+
+- The ChatGPT token uses the model in `CODEX_MODEL`. When that is empty or missing, it uses `OPENAI_MODEL`. When both are missing, the ChatGPT token is skipped.
+- When the ChatGPT token was attempted but the summary came from the OpenAI API key or Gemini, a notice names the provider and the model. If the cause was an expired token that could not be refreshed, the notice says so. It stays on the screen until you dismiss it.
 - Missing configuration or a provider failure falls through to the next provider. The configured timeout applies separately to each provider attempt; its default is 180 seconds and it must be a positive, supported value.
 - If every provider fails, the run fails and the existing summary block is not written or replaced.
 - If `summaryEnabled` is disabled in Settings, summary generation is skipped without reading provider configuration or writing a summary.
 
-### Codex OAuth
+### ChatGPT token (Codex OAuth)
 
-Codex OAuth support is desktop-only and uses the Linux/POSIX Codex authentication path `~/.codex/auth.json`. The plugin reads this file in read-only mode on every Codex request. Authentication requires `auth_mode` to be `chatgpt`, plus an access token and account ID.
+The plugin can use the ChatGPT login of [Codex CLI](https://github.com/openai/codex). Install Codex CLI and run `codex login` once in a terminal.
 
-The plugin never refreshes credentials, writes the auth file, or runs the Codex CLI. After an HTTP 401 response, it reloads the file and retries once only when the account ID is unchanged. An account switch or another authentication failure ends the Codex attempt and falls through to Gemini.
+This is desktop-only and uses the Linux/POSIX Codex authentication path `~/.codex/auth.json`. The plugin reads this file in read-only mode on every Codex request. Authentication requires `auth_mode` to be `chatgpt`, plus an access token and account ID.
+
+#### Expiry and refresh
+
+- **Login token** in Settings shows whether the token is within its expiry, when it expires (in local time), and how much time is left. It only reads the local file and does not use the network. A token within its expiry does not guarantee that a summary will succeed.
+- **Refresh token** asks Codex CLI to refresh the login. The result counts as a success only when the expiry in the login file has moved forward. If it fails, the reason is shown; if it keeps failing, run `codex login` again.
+- Right before a summary, a token that has expired or has five minutes or less left is refreshed once in the same way. If that fails, a token that is still within its expiry is sent anyway, and an expired one is not sent: the next provider is attempted instead.
+- A refresh is limited to 30 seconds. After that, the Codex CLI process is stopped.
+
+The plugin never writes the auth file and never uses the refresh token itself. Only Codex CLI does. After an HTTP 401 response, the plugin reloads the file and retries once only when the account ID is unchanged. An account switch or another authentication failure ends this attempt and falls through to the next provider.
+
+#### Codex CLI path
+
+Codex CLI is needed only for refreshing. Obsidian started from a desktop launcher often has a shorter `PATH` than a terminal, so the plugin also searches common install locations (Homebrew, npm, pnpm, nvm, Volta, Bun, asdf, mise, and fnm).
+
+If Codex CLI is not found, set **Codex CLI path** to its absolute path, for example `/path/to/codex`. The path is saved on the device, not in the vault, so a synced vault can use a different path on each device. A path that does not work is reported and not replaced by another installation.
 
 Before reading credentials, the plugin verifies POSIX ownership and permissions, rejects symbolic links, and enforces an auth-file size limit. Codex OAuth is therefore unavailable on mobile and unsupported non-POSIX environments.
 
@@ -144,9 +175,13 @@ Behavior when the folder already exists:
   - Verify `systemPromptPath` (Vault path) exists.
   - Verify `envPath` (absolute path) exists.
   - Verify `summaryEnabled` and the OpenAI/Gemini key and model pairs in `.env`.
-  - For Codex OAuth, verify Codex is logged in with ChatGPT authentication and that `~/.codex/auth.json` has the current user as owner, restrictive POSIX permissions, a supported size, and is not a symbolic link.
-  - Inspect the safe provider-attempt transitions in the log to see which fixed-order attempts failed.
+  - Verify that `LLM_PROVIDER` is `openai`, `gemini`, or empty.
+  - For the ChatGPT token, check **Login token** in Settings, and verify that `~/.codex/auth.json` has the current user as owner, restrictive POSIX permissions, a supported size, and is not a symbolic link.
+  - Inspect the safe provider-attempt transitions in the log to see which attempts failed.
   - See "Summary generation behavior" above.
+- **"Token was not refreshed"**
+  - If Codex CLI was not found, set **Codex CLI path**.
+  - Otherwise, run `codex login` in a terminal.
 - **"Already running"**
   - The plugin prevents concurrent runs. Wait for the current run to finish.
 
@@ -154,7 +189,7 @@ Behavior when the folder already exists:
 
 - API keys must not be stored inside the Vault.
 - The plugin reads LLM credentials from an external `.env` file.
-- Codex credentials remain in the external read-only `~/.codex/auth.json`; the plugin neither refreshes nor writes them and never invokes the Codex CLI.
+- Codex credentials remain in the external read-only `~/.codex/auth.json`; the plugin never writes them. It starts Codex CLI, without a shell, only to refresh the login, and does not log or display its output.
 - Keep `.env` and `~/.codex/auth.json` owned by the current user with restrictive filesystem permissions. Do not use a symbolic link for the Codex auth file.
 - Logs enforce redaction and contain provider/model metadata and fixed failure reasons, not credentials or raw provider errors.
 
