@@ -15,6 +15,19 @@ export type ProviderChainDependencies = {
 	createGemini?: (apiKey: string, model: string) => LlmProvider;
 };
 
+type ProviderSelector = 'openai' | 'gemini';
+
+// LLM_PROVIDER selects which providers may run:
+// - "openai" (also when absent or empty): ChatGPT token -> OpenAI API key -> Gemini.
+// - "gemini": Gemini only.
+// The rejected value is never echoed because a misplaced secret could end up there.
+function parseProviderSelector(value: string | undefined): ProviderSelector {
+	const selector = value?.trim() ?? '';
+	if (selector.length === 0 || selector === 'openai') return 'openai';
+	if (selector === 'gemini') return 'gemini';
+	throw new Error('LLM_PROVIDER_INVALID');
+}
+
 function throwingProvider(code: string): LlmProvider {
 	return {
 		async summarize(): Promise<string> {
@@ -43,19 +56,45 @@ export async function createProviderChain(
 	if (envPath.length === 0) throw new Error('ENV_PATH_MISSING');
 
 	const env = await (dependencies.readEnv ?? readEnvFileOrThrow)(envPath);
+	const selector = parseProviderSelector(env.LLM_PROVIDER);
 	const openAiModel = env.OPENAI_MODEL?.trim() ?? '';
 	const openAiApiKey = env.OPENAI_API_KEY?.trim() ?? '';
-	const codexModel = env.CODEX_MODEL?.trim() || 'gpt-5.4-mini';
+	const codexModel = env.CODEX_MODEL?.trim() || openAiModel;
 	const geminiApiKey = env.GEMINI_API_KEY?.trim() ?? '';
 	const geminiModel = env.GEMINI_MODEL?.trim() ?? '';
 	const createOpenAi = dependencies.createOpenAi ?? ((apiKey, model) => new OpenAiChatProvider(apiKey, model));
 	const createCodex = dependencies.createCodex ?? ((model) => new CodexOAuthProvider(model));
 	const createGemini = dependencies.createGemini ?? ((apiKey, model) => new GeminiProvider(apiKey, model));
 	const openAiModelIsInvalid = openAiModel.length > 0 && !isValidModel(openAiModel);
-	const codexModelIsInvalid = !isValidModel(codexModel);
+	const codexModelIsInvalid = codexModel.length > 0 && !isValidModel(codexModel);
 	const geminiModelIsInvalid = geminiModel.length > 0 && !isValidModel(geminiModel);
 
+	const createGeminiAttempt = (): ProviderAttempt => ({
+		providerName: 'gemini',
+		model: geminiModelIsInvalid ? '<invalid>' : geminiModel,
+		provider: geminiApiKey.length === 0
+			? throwingProvider('GEMINI_API_KEY_MISSING')
+			: geminiModel.length === 0
+				? throwingProvider('GEMINI_MODEL_MISSING')
+				: geminiModelIsInvalid
+					? throwingProvider('GEMINI_MODEL_INVALID')
+					: createProviderOrFailure(
+						() => createGemini(geminiApiKey, geminiModel),
+						'GEMINI_PROVIDER_CREATE_FAILED'
+					),
+	});
+	if (selector === 'gemini') return [createGeminiAttempt()];
+
 	return [
+		{
+			providerName: 'codex',
+			model: codexModelIsInvalid ? '<invalid>' : codexModel,
+			provider: codexModel.length === 0
+				? throwingProvider('CODEX_MODEL_MISSING')
+				: codexModelIsInvalid
+					? throwingProvider('CODEX_MODEL_INVALID')
+					: createProviderOrFailure(() => createCodex(codexModel), 'CODEX_PROVIDER_CREATE_FAILED'),
+		},
 		{
 			providerName: 'openai',
 			model: openAiModelIsInvalid ? '<invalid>' : openAiModel,
@@ -70,27 +109,7 @@ export async function createProviderChain(
 							'OPENAI_PROVIDER_CREATE_FAILED'
 						),
 		},
-		{
-			providerName: 'codex',
-			model: codexModelIsInvalid ? '<invalid>' : codexModel,
-			provider: codexModelIsInvalid
-				? throwingProvider('CODEX_MODEL_INVALID')
-				: createProviderOrFailure(() => createCodex(codexModel), 'CODEX_PROVIDER_CREATE_FAILED'),
-		},
-		{
-			providerName: 'gemini',
-			model: geminiModelIsInvalid ? '<invalid>' : geminiModel,
-			provider: geminiApiKey.length === 0
-				? throwingProvider('GEMINI_API_KEY_MISSING')
-				: geminiModel.length === 0
-					? throwingProvider('GEMINI_MODEL_MISSING')
-					: geminiModelIsInvalid
-						? throwingProvider('GEMINI_MODEL_INVALID')
-						: createProviderOrFailure(
-							() => createGemini(geminiApiKey, geminiModel),
-							'GEMINI_PROVIDER_CREATE_FAILED'
-						),
-		},
+		createGeminiAttempt(),
 	];
 }
 

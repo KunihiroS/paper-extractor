@@ -175,6 +175,9 @@ export async function generateSummary(
 			} else if (errorToken === 'ENV_READ_FAILED') {
 				reason = 'ENV_READ_FAILED';
 				dependencies.notice('Failed to read env file.', 10000);
+			} else if (errorToken === 'LLM_PROVIDER_INVALID') {
+				reason = 'LLM_PROVIDER_INVALID';
+				dependencies.notice('LLM_PROVIDER in the env file must be "openai" or "gemini".', 10000);
 			} else {
 				reason = 'PROVIDER_CHAIN_CREATE_FAILED';
 				dependencies.notice('LLM provider chain could not be created.', 10000);

@@ -654,6 +654,31 @@ async function testEnvReadFailureRetainsReasonWithoutExceptionMetadataOrProvider
 	}
 }
 
+async function testUnsupportedProviderSelectorIsReportedWithoutProviderOrNoteWork() {
+	const providerCalls = [];
+	const harness = createHarness({
+		chain: [attempt('codex', 'must-not-run', async () => {
+			providerCalls.push('summarize:codex');
+			return 'must not be written';
+		})],
+		dependencies: {
+			createProviderChain: async () => {
+				throw new Error('LLM_PROVIDER_INVALID');
+			},
+		},
+	});
+
+	await runSummary(harness);
+
+	assert.deepEqual(providerCalls, []);
+	assert.deepEqual(harness.modifications, []);
+	assert.deepEqual(harness.notices.at(-1), {
+		message: 'LLM_PROVIDER in the env file must be "openai" or "gemini".',
+		duration: 10000,
+	});
+	assert.match(finalLog(harness.logs), /result=NG reason=LLM_PROVIDER_INVALID(?: |$)/);
+}
+
 async function testUnexpectedProviderChainErrorOmitsAllExceptionMetadata() {
 	const privateName = 'private-error-name';
 	const privateCode = 'tenant-secret-code';
@@ -742,6 +767,7 @@ async function main() {
 	await run('invalid timeout fails before chain construction', testInvalidTimeoutFailsBeforeChainAndProviderAttempts);
 	await run('missing env path retains specific diagnostics without provider or note work', testMissingEnvPathRetainsSpecificDiagnosticsWithoutProviderOrNoteWork);
 	await run('env read failure retains reason without exception metadata or provider or note work', testEnvReadFailureRetainsReasonWithoutExceptionMetadataOrProviderOrNoteWork);
+	await run('unsupported provider selector is reported without provider or note work', testUnsupportedProviderSelectorIsReportedWithoutProviderOrNoteWork);
 	await run('unexpected provider-chain error omits all exception metadata', testUnexpectedProviderChainErrorOmitsAllExceptionMetadata);
 	await run('wait interval is always cleared after starting', testWaitIntervalAlwaysClearedAfterItStarts);
 	console.log('summary_generator_fallback integration tests passed');
