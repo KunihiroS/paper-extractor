@@ -1,4 +1,4 @@
-import type {LlmProvider, SummarizeParams} from './types';
+import {TokenExpiredError, type LlmProvider, type SummarizeParams} from './types';
 
 export type ProviderAttempt = {
 	providerName: string;
@@ -6,7 +6,7 @@ export type ProviderAttempt = {
 	provider: LlmProvider;
 };
 
-export type AttemptFailureReason = 'PROVIDER_ERROR' | 'TIMEOUT';
+export type AttemptFailureReason = 'PROVIDER_ERROR' | 'TIMEOUT' | 'TOKEN_EXPIRED';
 
 export type AttemptEvent =
 	| {type: 'start'; attempt: number; providerName: string; model: string}
@@ -91,6 +91,12 @@ function runWithTimeout<T>(
 	});
 }
 
+function failureReason(error: unknown): AttemptFailureReason {
+	if (error instanceof ProviderTimeoutError) return 'TIMEOUT';
+	if (error instanceof TokenExpiredError) return 'TOKEN_EXPIRED';
+	return 'PROVIDER_ERROR';
+}
+
 function eventBase(attempt: ProviderAttempt, attemptNumber: number) {
 	return {
 		attempt: attemptNumber,
@@ -137,9 +143,7 @@ export async function summarizeWithFallback(
 				attempts: immutableAttempts(results),
 			};
 		} catch (error) {
-			const reason: AttemptFailureReason = error instanceof ProviderTimeoutError
-				? 'TIMEOUT'
-				: 'PROVIDER_ERROR';
+			const reason = failureReason(error);
 			results.push({...base, outcome: 'failure', reason});
 			emitAttempt(options.onAttempt, {type: 'failure', ...base, reason});
 		}

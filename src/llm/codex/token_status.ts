@@ -6,7 +6,7 @@ export type TokenStatus =
 	| Readonly<{state: 'unknown' | 'unavailable'}>;
 
 export type TokenStatusOptions = {
-	authPath?: string;
+	authPath?: string | undefined;
 	now?: () => number;
 	safeReaderDependencies?: SafeReaderDependencies;
 };

@@ -3,12 +3,15 @@ import {readEnvFileOrThrow, type EnvVars} from './env';
 import type {ProviderAttempt} from './fallback';
 import type {LlmProvider} from './types';
 import {OpenAiChatProvider} from './providers/openai_chat_provider';
+import {withFreshToken} from './codex/token_guard';
 import {CodexOAuthProvider} from './providers/codex_oauth_provider';
 import {GeminiProvider} from './providers/gemini_provider';
 import * as os from 'os';
 import * as path from 'path';
 
 export type ProviderChainDependencies = {
+	/** Location of Codex CLI on this device. Empty means automatic discovery. */
+	codexCliPath?: string;
 	readEnv?: (envPath: string) => Promise<EnvVars>;
 	createOpenAi?: (apiKey: string, model: string) => LlmProvider;
 	createCodex?: (model: string) => LlmProvider;
@@ -63,7 +66,10 @@ export async function createProviderChain(
 	const geminiApiKey = env.GEMINI_API_KEY?.trim() ?? '';
 	const geminiModel = env.GEMINI_MODEL?.trim() ?? '';
 	const createOpenAi = dependencies.createOpenAi ?? ((apiKey, model) => new OpenAiChatProvider(apiKey, model));
-	const createCodex = dependencies.createCodex ?? ((model) => new CodexOAuthProvider(model));
+	const createCodex = dependencies.createCodex ?? ((model) => withFreshToken(
+		new CodexOAuthProvider(model),
+		{configuredCliPath: dependencies.codexCliPath ?? ''}
+	));
 	const createGemini = dependencies.createGemini ?? ((apiKey, model) => new GeminiProvider(apiKey, model));
 	const openAiModelIsInvalid = openAiModel.length > 0 && !isValidModel(openAiModel);
 	const codexModelIsInvalid = codexModel.length > 0 && !isValidModel(codexModel);

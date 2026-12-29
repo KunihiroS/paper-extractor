@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import jitiFactory from 'jiti';
+import {fakeCli, REPLY_OK, withCli} from './codex_fixtures.mjs';
 
 const jiti = jitiFactory(import.meta.url);
 const providerModule = jiti('../src/llm/createProvider.ts');
@@ -513,6 +515,28 @@ async function testEnvPathAndReadFailuresRemainFactoryFailures() {
 	assert.equal(readCalls, 1);
 }
 
+async function testDefaultCodexProviderRefreshesThroughTheConfiguredCli() {
+	const claims = {exp: Math.floor(Date.now() / 1000) - 60};
+	await withCli(fakeCli(REPLY_OK), async ({root, cliPath, calls}) => {
+		const previousHome = process.env.HOME;
+		process.env.HOME = root;
+		try {
+			const chain = await createProviderChain(settings(), {
+				readEnv: async () => fullEnv(),
+				codexCliPath: cliPath,
+			});
+			const code = await rejectionCode(() => attemptNamed(chain, 'codex').provider.summarize({
+				systemPrompt: 'system',
+				userContent: 'paper',
+			}));
+			assert.equal(code, 'TOKEN_EXPIRED');
+		} finally {
+			process.env.HOME = previousHome;
+		}
+		assert.equal((await calls()).at(-1).method, 'account/read');
+	}, {claims});
+}
+
 async function testManifestDeclaresDesktopOnly() {
 	const manifest = jiti('../manifest.json');
 	assert.equal(manifest.isDesktopOnly, true);
@@ -535,6 +559,7 @@ await testMissingConfigurationIsDeferredPerAttempt();
 await testValidFactoriesReceiveTrimmedConfiguration();
 await testCodexAuthIsLazyAtConstruction();
 await testEnvPathAndReadFailuresRemainFactoryFailures();
+await testDefaultCodexProviderRefreshesThroughTheConfiguredCli();
 await testManifestDeclaresDesktopOnly();
 
 console.log('llm_provider_chain tests passed');
